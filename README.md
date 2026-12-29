@@ -27,6 +27,9 @@
 - ~~[zeabur部署的使用文档(需付费)](./wiki/zeabur.md) 感谢**墨舞ink**编写~~（已过时且暂时无人更新，欢迎提交pull requests）
 
 ###  更新日志
+#-1.1.1:如果你在 SillyTavern 選的是 Google AI Studio，Reverse Proxy（反向代理網址） 要改成：
+
+（結尾只能到 /gemini，不要加 /v1 或 /v1beta。）
 #-1.1.0：適配新Gemini AQ.字頭Api.key、修復3-4的search功能
 
 
