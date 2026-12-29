@@ -1,4 +1,3 @@
-import requests
 from app.utils.logging import log
 import app.config.settings as settings
 
@@ -18,9 +17,12 @@ async def check_version():
                 version_line.split("=")[1] if "=" in version_line else "0.0.0"
             )
 
-        # 获取远程版本
+        # 获取远程版本（使用异步客户端，避免阻塞事件循环）
+        from app.services.gemini import GeminiClient
+
         github_url = "https://raw.githubusercontent.com/wyeeeee/hajimi/refs/heads/main/version.txt"
-        response = requests.get(github_url, timeout=5)
+        client = GeminiClient.get_async_client()
+        response = await client.get(github_url, timeout=5)
         if response.status_code == 200:
             version_line = response.text.strip()
             settings.version["remote_version"] = (

@@ -1,3 +1,4 @@
+import secrets
 from typing import Optional
 from fastapi import HTTPException, Header, Query
 import app.config.settings as settings
@@ -17,9 +18,7 @@ async def custom_verify_password(
     alt: Optional[str] = None,
 ):
     """
-    @@ -15,22 +18,79 @@
-        2. 根据类型，与项目配置的密钥进行比对。
-        3. 如果 Key 无效、缺失或不匹配，则抛出 HTTPException。
+    校验请求携带的访问密码或 API Key。
     """
     client_provided_api_key: Optional[str] = None
 
@@ -32,12 +31,16 @@ async def custom_verify_password(
         token = authorization.split(" ", 1)[1]
         client_provided_api_key = token
 
-    # 进行校验和比对
-    if (not client_provided_api_key) or (client_provided_api_key != settings.PASSWORD):
+    # 使用常量时间比对校验密码
+    if (
+        not isinstance(client_provided_api_key, str)
+        or not client_provided_api_key
+        or not secrets.compare_digest(client_provided_api_key, settings.PASSWORD)
+    ):
         raise HTTPException(status_code=401, detail="Unauthorized: Invalid token")
 
 
 def verify_web_password(password: str):
-    if password != settings.WEB_PASSWORD:
+    if not isinstance(password, str):
         return False
-    return True
+    return secrets.compare_digest(password, settings.WEB_PASSWORD)

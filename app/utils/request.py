@@ -30,10 +30,13 @@ class ActiveRequestsManager:
 
     def clean_completed(self):
         """清理所有已完成或已取消的任务"""
-
-        for key, task in self.active_requests.items():
-            if task.done() or task.cancelled():
-                del self.active_requests[key]
+        completed_keys = [
+            key
+            for key, task in list(self.active_requests.items())
+            if task.done() or task.cancelled()
+        ]
+        for key in completed_keys:
+            self.active_requests.pop(key, None)
 
         # if keys_to_remove:
         #    log('info', f"清理已完成请求任务: {len(keys_to_remove)}个", cleanup='active_requests')

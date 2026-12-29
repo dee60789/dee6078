@@ -197,14 +197,15 @@ export const useDashboardStore = defineStore('dashboard', () => {
   }
 
   // 切换Vertex AI配置
-  async function toggleVertex() {
+  async function toggleVertex(password) {
     try {
       const newValue = !config.value.enableVertex
-      await updateConfig('enableVertex', newValue, '123') // 使用默认密码
+      await updateConfig('enableVertex', newValue, password)
       // 更新本地状态
       config.value.enableVertex = newValue
     } catch (error) {
       console.error('切换Vertex AI失败:', error)
+      throw error
     }
   }
 

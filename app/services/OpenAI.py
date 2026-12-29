@@ -32,6 +32,7 @@ class OpenAIClient:
     def __init__(self, api_key: str):
         self.api_key = api_key
 
+    @staticmethod
     def filter_data_by_whitelist(data, allowed_keys):
         """
         根据白名单过滤字典。
@@ -42,13 +43,10 @@ class OpenAIClient:
         Returns:
             dict: 只包含白名单中键的新字典。
         """
-        # 使用集合(set)可以提高查找效率，特别是当白名单很大时
         allowed_keys_set = set(allowed_keys)
-        # 使用字典推导式创建过滤后的新字典
-        filtered_data = {
+        return {
             key: value for key, value in data.items() if key in allowed_keys_set
         }
-        return filtered_data
 
     # 真流式处理
     async def stream_chat(self, request: ChatCompletionRequest):
@@ -64,9 +62,15 @@ class OpenAIClient:
             "presence_penalty",
         ]
 
-        data = self.filter_data_by_whitelist(request, whitelist)
+        raw_data = (
+            request.model_dump(exclude_none=True)
+            if hasattr(request, "model_dump")
+            else dict(request)
+        )
+        data = self.filter_data_by_whitelist(raw_data, whitelist)
 
-        if settings.search["search_mode"] and data.model.endswith("-search"):
+        model_name = data.get("model", "")
+        if settings.search["search_mode"] and model_name.endswith("-search"):
             log(
                 "INFO",
                 "开启联网搜索模式",
@@ -74,7 +78,7 @@ class OpenAIClient:
             )
             data.setdefault("tools", []).append({"google_search": {}})
 
-        data.model = data.model.removesuffix("-search")
+        data["model"] = model_name.removesuffix("-search")
 
         # 真流式请求处理逻辑
         extra_log = {

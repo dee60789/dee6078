@@ -1,7 +1,6 @@
 from fastapi import APIRouter, HTTPException
 from datetime import datetime
 import asyncio
-import threading
 from app.utils import log_manager
 import app.config.settings as settings
 import app.vertex.config as app_config
@@ -330,12 +329,12 @@ async def update_config(config_data: dict):
             log("info", f"Vertex Express已更新为：{config_value}")
 
         elif config_key == "vertex_express_api_key":
-            if not isinstance(config_value, str):
+            if isinstance(config_value, bool) or not config_value or (
+                isinstance(config_value, str) and config_value.lower() == "true"
+            ):
+                log("info", "Vertex Express API Key未更新，因为值为空或为布尔占位值")
+            elif not isinstance(config_value, str):
                 raise HTTPException(status_code=422, detail="参数类型错误：应为字符串")
-
-            # 检查是否为空字符串或"true"，如果是，则不更新
-            if not config_value or config_value.lower() == "true":
-                log("info", "Vertex Express API Key未更新，因为值为空或为'true'")
             else:
                 settings.VERTEX_EXPRESS_API_KEY = config_value
                 # 更新app_config中的API密钥列表
@@ -462,20 +461,21 @@ async def update_config(config_data: dict):
             log("info", f"Vertex AI 已更新为：{config_value}")
 
         elif config_key == "google_credentials_json":
-            if not isinstance(config_value, str):  # Allow empty string to clear
-                raise HTTPException(
-                    status_code=422,
-                    detail="参数类型错误：Google Credentials JSON 应为字符串",
-                )
-
-            # 检查是否为空字符串或"true"，如果是，则不更新
-            if not config_value or config_value.lower() == "true":
-                log("info", "Google Credentials JSON未更新，因为值为空或为'true'")
+            if isinstance(config_value, bool) or not config_value or (
+                isinstance(config_value, str) and config_value.lower() == "true"
+            ):
+                log("info", "Google Credentials JSON未更新，因为值为空或为布尔占位值")
                 save_settings()  # 仍然保存其他可能的设置更改
                 return {
                     "status": "success",
                     "message": f"配置项 {config_key} 未更新，值为空或为'true'",
                 }
+
+            if not isinstance(config_value, str):  # Allow empty string to clear
+                raise HTTPException(
+                    status_code=422,
+                    detail="参数类型错误：Google Credentials JSON 应为字符串",
+                )
 
             # Validate JSON structure if not empty
             if config_value:
@@ -734,10 +734,8 @@ async def test_api_keys(password_data: dict):
         # 获取有效密钥列表
         valid_keys = key_manager.api_keys.copy()
 
-        # 启动异步测试
-        threading.Thread(
-            target=start_api_key_test_in_thread, args=(valid_keys,), daemon=True
-        ).start()
+        # 在当前事件循环启动异步并发检测
+        asyncio.create_task(run_api_key_test_async(valid_keys))
 
         return {
             "status": "success",
@@ -757,23 +755,7 @@ async def get_test_api_keys_progress():
     Returns:
         dict: 进度信息
     """
-    return api_key_test_progress
-
-
-def check_api_key_in_thread(key):
-    """在线程中检查单个API密钥的有效性"""
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    try:
-        is_valid = loop.run_until_complete(test_api_key(key))
-        if is_valid:
-            log("info", f"API密钥 {key[:8]}... 有效")
-            return key, True
-        else:
-            log("warning", f"API密钥 {key[:8]}... 无效")
-            return key, False
-    finally:
-        loop.close()
+    return dict(api_key_test_progress)
 
 
 async def test_api_key(key):
@@ -787,14 +769,13 @@ async def test_api_key(key):
         return False
 
 
-def start_api_key_test_in_thread(keys):
-    """在线程中启动API密钥检测过程"""
-    # 重置进度信息
+async def run_api_key_test_async(keys):
+    """在主事件循环中以受控并发检测所有 API 密钥"""
     api_key_test_progress.update(
         {
             "is_running": True,
             "completed": 0,
-            "total": 0,  # 稍后会更新
+            "total": 0,
             "valid": 0,
             "invalid": 0,
             "is_completed": False,
@@ -802,53 +783,41 @@ def start_api_key_test_in_thread(keys):
     )
 
     try:
-        # 获取所有需要检测的密钥（包括当前GEMINI_API_KEYS和INVALID_API_KEYS）
-        current_keys = keys
-
-        # 获取当前无效密钥
         invalid_api_keys = (
             settings.INVALID_API_KEYS.split(",") if settings.INVALID_API_KEYS else []
         )
         invalid_api_keys = [key.strip() for key in invalid_api_keys if key.strip()]
 
-        # 合并所有需要测试的密钥，去重
-        all_keys_to_test = list(set(current_keys + invalid_api_keys))
-
-        # 更新总数
+        all_keys_to_test = list(dict.fromkeys(list(keys) + invalid_api_keys))
         api_key_test_progress["total"] = len(all_keys_to_test)
 
-        # 创建有效和无效密钥列表
         valid_keys = []
         invalid_keys = []
+        semaphore = asyncio.Semaphore(5)
 
-        # 检查每个密钥
-        for key in all_keys_to_test:
-            # 检查密钥
-            _, is_valid = check_api_key_in_thread(key)
+        async def _check_one(key: str):
+            async with semaphore:
+                is_valid = await test_api_key(key)
+                if is_valid:
+                    log("info", f"API密钥 {key[:8]}... 有效")
+                    valid_keys.append(key)
+                    api_key_test_progress["valid"] += 1
+                else:
+                    log("warning", f"API密钥 {key[:8]}... 无效")
+                    invalid_keys.append(key)
+                    api_key_test_progress["invalid"] += 1
+                api_key_test_progress["completed"] += 1
 
-            # 更新进度
-            api_key_test_progress["completed"] += 1
+        await asyncio.gather(*(_check_one(k) for k in all_keys_to_test))
 
-            # 将密钥添加到相应列表
-            if is_valid:
-                valid_keys.append(key)
-                api_key_test_progress["valid"] += 1
-            else:
-                invalid_keys.append(key)
-                api_key_test_progress["invalid"] += 1
+        # 使用 key_manager 的异步锁更新密钥列表
+        async with key_manager.lock:
+            key_manager.api_keys = valid_keys
+            key_manager._reset_key_stack()
 
-        # 更新全局密钥列表
-        key_manager.api_keys = valid_keys
-
-        # 更新设置中的有效和无效密钥
         settings.GEMINI_API_KEYS = ",".join(valid_keys)
         settings.INVALID_API_KEYS = ",".join(invalid_keys)
-
-        # 保存设置
         save_settings()
-
-        # 重置密钥栈
-        key_manager._reset_key_stack()
 
         log(
             "info",
@@ -857,7 +826,6 @@ def start_api_key_test_in_thread(keys):
     except Exception as e:
         log("error", f"API密钥检测过程中发生错误: {str(e)}")
     finally:
-        # 标记检测完成
         api_key_test_progress.update({"is_running": False, "is_completed": True})
 
 

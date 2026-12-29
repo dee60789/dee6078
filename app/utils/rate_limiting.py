@@ -4,6 +4,37 @@ from fastapi import HTTPException, Request
 
 rate_limit_data = {}
 rate_limit_lock = asyncio.Lock()
+_last_cleanup_time = 0
+
+
+def get_client_ip(request: Request) -> str:
+    """提取客户端真实 IP，兼容反向代理（如 Hugging Face Spaces）。"""
+    forwarded_for = request.headers.get("x-forwarded-for")
+    if forwarded_for:
+        first_ip = forwarded_for.split(",")[0].strip()
+        if first_ip:
+            return first_ip
+    real_ip = request.headers.get("x-real-ip")
+    if real_ip and real_ip.strip():
+        return real_ip.strip()
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def _cleanup_expired_entries(now: int):
+    """清理过期的速率限制键，防止内存无限增长。"""
+    global _last_cleanup_time
+    if now - _last_cleanup_time < 60 and len(rate_limit_data) < 2000:
+        return
+    _last_cleanup_time = now
+    expired_keys = [
+        k
+        for k, (_, ts) in rate_limit_data.items()
+        if now - ts >= 86400
+    ]
+    for k in expired_keys:
+        rate_limit_data.pop(k, None)
 
 
 async def protect_from_abuse(
@@ -14,13 +45,15 @@ async def protect_from_abuse(
     now = int(time.time())
     minute = now // 60
     day = now // (60 * 60 * 24)
+    client_ip = get_client_ip(request)
 
-    minute_key = f"{request.url.path}:{minute}"
-    day_key = f"{request.client.host}:{day}"
+    minute_key = f"m:{client_ip}:{request.url.path}:{minute}"
+    day_key = f"d:{client_ip}:{day}"
 
     async with rate_limit_lock:
-        minute_count, minute_timestamp = rate_limit_data.get(minute_key, (0, now))
+        _cleanup_expired_entries(now)
 
+        minute_count, minute_timestamp = rate_limit_data.get(minute_key, (0, now))
         if now - minute_timestamp >= 60:
             minute_count = 0
             minute_timestamp = now

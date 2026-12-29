@@ -78,19 +78,89 @@ class APIKeyManager:
     #                            run_date=datetime.now() + timedelta(seconds=self.api_key_blacklist_duration))
 
 
+async def select_available_keys(
+    key_manager,
+    batch_size: int,
+    request_type: str,
+    model: str,
+):
+    """按批获取未达到每日上限的可用 API 密钥，返回 (valid_keys, hit_daily_limit)。"""
+    from app.utils.logging import log
+    from app.utils.stats import get_api_key_usage
+
+    valid_keys = []
+    checked_keys = set()
+    all_keys_checked = False
+
+    while len(valid_keys) < batch_size:
+        api_key = await key_manager.get_available_key()
+        if not api_key:
+            break
+
+        if api_key in checked_keys:
+            all_keys_checked = True
+            break
+
+        checked_keys.add(api_key)
+        usage = await get_api_key_usage(settings.api_call_stats, api_key)
+        if settings.API_KEY_DAILY_LIMIT <= 0 or usage < settings.API_KEY_DAILY_LIMIT:
+            valid_keys.append(api_key)
+        else:
+            log(
+                "warning",
+                f"API密钥 {api_key[:8]}... 已达到每日调用限制 ({usage}/{settings.API_KEY_DAILY_LIMIT})",
+                extra={
+                    "key": api_key[:8],
+                    "request_type": request_type,
+                    "model": model,
+                },
+            )
+
+    hit_daily_limit = bool(all_keys_checked and not valid_keys)
+    if hit_daily_limit:
+        log(
+            "warning",
+            "所有API密钥已达到每日调用限制，停止继续轮询",
+            extra={"request_type": request_type, "model": model},
+        )
+
+    return valid_keys, hit_daily_limit
+
+
+def attach_exception_consumer(tasks):
+    """为后台继续运行的并发缓存任务挂载异常消费回调，避免未检索异常警告。"""
+    def _consume(task: asyncio.Task):
+        if not task.cancelled():
+            task.exception()
+
+    for _, task in tasks:
+        if not task.done():
+            task.add_done_callback(_consume)
+
+
+async def cancel_pending_tasks(tasks):
+    """取消尚未完成的并发任务并回收其异常，避免未消费异常警告。"""
+    pending = [task for _, task in tasks if not task.done()]
+    if not pending:
+        return
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+
+
 async def test_api_key(api_key: str) -> bool:
     """
     测试 API 密钥是否有效。
     """
     try:
-        import httpx
+        from app.services.gemini import GeminiClient
 
         url = "https://generativelanguage.googleapis.com/v1beta/models?key={}".format(
             api_key
         )
-        async with httpx.AsyncClient() as client:
-            response = await client.get(url)
-            response.raise_for_status()
-            return True
+        client = GeminiClient.get_async_client()
+        response = await client.get(url, timeout=15)
+        response.raise_for_status()
+        return True
     except Exception:
         return False

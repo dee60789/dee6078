@@ -3,11 +3,15 @@ from fastapi.responses import StreamingResponse
 from app.models.schemas import ChatCompletionRequest
 from app.services import GeminiClient
 from app.utils import update_api_call_stats
+from app.utils.api_key import (
+    select_available_keys,
+    cancel_pending_tasks,
+    attach_exception_consumer,
+)
 from app.utils.error_handling import handle_gemini_error
 from app.utils.logging import log
 import app.config.settings as settings
 from app.utils.response import gemini_from_text, openAI_from_Gemini, openAI_from_text
-from app.utils.stats import get_api_key_usage
 
 
 # 非流式请求处理函数
@@ -273,59 +277,16 @@ async def process_request(
 
     # 空响应计数
     empty_response_count = 0
+    hit_daily_limit = False
 
     # 尝试使用不同API密钥，直到达到最大重试次数或空响应限制
     while (current_try_num < max_retry_num) and (
         empty_response_count < settings.MAX_EMPTY_RESPONSES
     ):
-        # 获取当前批次的密钥数量
         batch_num = min(max_retry_num - current_try_num, current_concurrent)
-
-        # 获取当前批次的密钥
-        valid_keys = []
-        checked_keys = set()  # 用于记录已检查过的密钥
-        all_keys_checked = False  # 标记是否已检查所有密钥
-
-        # 尝试获取足够数量的有效密钥
-        while len(valid_keys) < batch_num:
-            api_key = await key_manager.get_available_key()
-            if not api_key:
-                break
-
-            # 如果这个密钥已经检查过，说明已经检查了所有密钥
-            if api_key in checked_keys:
-                all_keys_checked = True
-                break
-
-            checked_keys.add(api_key)
-            # 获取API密钥的调用次数
-            usage = await get_api_key_usage(settings.api_call_stats, api_key)
-            # 如果调用次数小于限制，则添加到有效密钥列表
-            if usage < settings.API_KEY_DAILY_LIMIT:
-                valid_keys.append(api_key)
-            else:
-                log(
-                    "warning",
-                    f"API密钥 {api_key[:8]}... 已达到每日调用限制 ({usage}/{settings.API_KEY_DAILY_LIMIT})",
-                    extra={
-                        "key": api_key[:8],
-                        "request_type": "non-stream",
-                        "model": chat_request.model,
-                    },
-                )
-
-        # 如果已经检查了所有密钥且没有找到有效密钥，则重置密钥栈
-        if all_keys_checked and not valid_keys:
-            log(
-                "warning",
-                "所有API密钥已达到每日调用限制，重置密钥栈",
-                extra={"request_type": "non-stream", "model": chat_request.model},
-            )
-            key_manager._reset_key_stack()
-            # 重置后重新获取一个密钥
-            api_key = await key_manager.get_available_key()
-            if api_key:
-                valid_keys = [api_key]
+        valid_keys, hit_daily_limit = await select_available_keys(
+            key_manager, batch_num, "non-stream", chat_request.model
+        )
 
         # 如果没有获取到任何有效密钥，跳出循环
         if not valid_keys:
@@ -382,54 +343,61 @@ async def process_request(
 
         # 等待所有任务完成或找到成功响应
         success = False
-        while tasks and not success:
-            # 短时间等待任务完成
-            done, pending = await asyncio.wait(
-                [task for _, task in tasks], return_when=asyncio.FIRST_COMPLETED
-            )
-            # 检查已完成的任务是否成功
-            for task in done:
-                api_key = tasks_map[task]
-                try:
-                    status = task.result()
-                    # 如果有成功响应内容
-                    if status == "success":
-                        success = True
-                        log(
-                            "info",
-                            "非流式请求成功",
-                            extra={
-                                "key": api_key[:8],
-                                "request_type": "non-stream",
-                                "model": chat_request.model,
-                            },
-                        )
-                        (
-                            cached_response,
-                            cache_hit,
-                        ) = await response_cache_manager.get_and_remove(cache_key)
-                        if is_gemini:
-                            return cached_response.data
-                        else:
-                            return openAI_from_Gemini(cached_response, stream=False)
-                    elif status == "empty":
-                        # 增加空响应计数
-                        empty_response_count += 1
-                        log(
-                            "warning",
-                            f"空响应计数: {empty_response_count}/{settings.MAX_EMPTY_RESPONSES}",
-                            extra={
-                                "key": api_key[:8],
-                                "request_type": "non-stream",
-                                "model": chat_request.model,
-                            },
-                        )
+        try:
+            while tasks and not success:
+                # 短时间等待任务完成
+                done, pending = await asyncio.wait(
+                    [task for _, task in tasks], return_when=asyncio.FIRST_COMPLETED
+                )
+                # 检查已完成的任务是否成功
+                for task in done:
+                    api_key = tasks_map[task]
+                    try:
+                        status = task.result()
+                        # 如果有成功响应内容
+                        if status == "success":
+                            success = True
+                            log(
+                                "info",
+                                "非流式请求成功",
+                                extra={
+                                    "key": api_key[:8],
+                                    "request_type": "non-stream",
+                                    "model": chat_request.model,
+                                },
+                            )
+                            (
+                                cached_response,
+                                cache_hit,
+                            ) = await response_cache_manager.get_and_remove(cache_key)
+                            if cache_hit and cached_response:
+                                attach_exception_consumer(tasks)
+                                if is_gemini:
+                                    return cached_response.data
+                                else:
+                                    return openAI_from_Gemini(cached_response, stream=False)
+                            success = False
+                        elif status == "empty":
+                            # 增加空响应计数
+                            empty_response_count += 1
+                            log(
+                                "warning",
+                                f"空响应计数: {empty_response_count}/{settings.MAX_EMPTY_RESPONSES}",
+                                extra={
+                                    "key": api_key[:8],
+                                    "request_type": "non-stream",
+                                    "model": chat_request.model,
+                                },
+                            )
 
-                except Exception as e:
-                    handle_gemini_error(e, api_key)
+                    except Exception as e:
+                        handle_gemini_error(e, api_key)
 
-                # 更新任务列表，移除已完成的任务
-                tasks = [(k, t) for k, t in tasks if not t.done()]
+                    # 更新任务列表，移除已完成的任务
+                    tasks = [(k, t) for k, t in tasks if not t.done()]
+        except asyncio.CancelledError:
+            await cancel_pending_tasks(tasks)
+            raise
 
         # 如果当前批次没有成功响应，并且还有密钥可用，则继续尝试
         if not success and valid_keys:
@@ -468,22 +436,27 @@ async def process_request(
                 )
 
     # 如果所有尝试都失败
+    failure_msg = (
+        "所有API密钥已达到每日调用限制\n请等待配额重置或添加新密钥"
+        if hit_daily_limit
+        else "所有API密钥均请求失败\n具体错误请查看轮询日志"
+    )
     log(
         "error",
-        "API key 替换失败，所有API key都已尝试，请重新配置或稍后重试",
+        failure_msg.replace("\n", "，"),
         extra={"request_type": "switch_key"},
     )
 
     if is_gemini:
         return gemini_from_text(
-            content="所有API密钥均请求失败\n具体错误请查看轮询日志",
+            content=failure_msg,
             finish_reason="STOP",
             stream=False,
         )
     else:
         return openAI_from_text(
             model=chat_request.model,
-            content="所有API密钥均请求失败\n具体错误请查看轮询日志",
+            content=failure_msg,
             finish_reason="stop",
             stream=False,
             role="error",
@@ -526,62 +499,16 @@ async def process_nonstream_with_keepalive_stream(
 
             # 空响应计数
             empty_response_count = 0
+            hit_daily_limit = False
 
             # 尝试使用不同API密钥，直到达到最大重试次数或空响应限制
             while (current_try_num < max_retry_num) and (
                 empty_response_count < settings.MAX_EMPTY_RESPONSES
             ):
-                # 获取当前批次的密钥数量
                 batch_num = min(max_retry_num - current_try_num, current_concurrent)
-
-                # 获取当前批次的密钥
-                valid_keys = []
-                checked_keys = set()  # 用于记录已检查过的密钥
-                all_keys_checked = False  # 标记是否已检查所有密钥
-
-                # 尝试获取足够数量的有效密钥
-                while len(valid_keys) < batch_num:
-                    api_key = await key_manager.get_available_key()
-                    if not api_key:
-                        break
-
-                    # 如果这个密钥已经检查过，说明已经检查了所有密钥
-                    if api_key in checked_keys:
-                        all_keys_checked = True
-                        break
-
-                    checked_keys.add(api_key)
-                    # 获取API密钥的调用次数
-                    usage = await get_api_key_usage(settings.api_call_stats, api_key)
-                    # 如果调用次数小于限制，则添加到有效密钥列表
-                    if usage < settings.API_KEY_DAILY_LIMIT:
-                        valid_keys.append(api_key)
-                    else:
-                        log(
-                            "warning",
-                            f"API密钥 {api_key[:8]}... 已达到每日调用限制 ({usage}/{settings.API_KEY_DAILY_LIMIT})",
-                            extra={
-                                "key": api_key[:8],
-                                "request_type": "non-stream",
-                                "model": chat_request.model,
-                            },
-                        )
-
-                # 如果已经检查了所有密钥且没有找到有效密钥，则重置密钥栈
-                if all_keys_checked and not valid_keys:
-                    log(
-                        "warning",
-                        "所有API密钥已达到每日调用限制，重置密钥栈",
-                        extra={
-                            "request_type": "non-stream",
-                            "model": chat_request.model,
-                        },
-                    )
-                    key_manager._reset_key_stack()
-                    # 重置后重新获取一个密钥
-                    api_key = await key_manager.get_available_key()
-                    if api_key:
-                        valid_keys = [api_key]
+                valid_keys, hit_daily_limit = await select_available_keys(
+                    key_manager, batch_num, "non-stream", chat_request.model
+                )
 
                 # 如果没有获取到任何有效密钥，跳出循环
                 if not valid_keys:
@@ -624,75 +551,81 @@ async def process_nonstream_with_keepalive_stream(
                 # 等待所有任务完成或找到成功响应
                 success = False
                 keepalive_counter = 0
-                while tasks and not success:
-                    # 短时间等待任务完成
-                    done, pending = await asyncio.wait(
-                        [task for _, task in tasks],
-                        timeout=settings.NONSTREAM_KEEPALIVE_INTERVAL,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
+                try:
+                    while tasks and not success:
+                        # 短时间等待任务完成
+                        done, pending = await asyncio.wait(
+                            [task for _, task in tasks],
+                            timeout=settings.NONSTREAM_KEEPALIVE_INTERVAL,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
 
-                    # 如果没有任务完成，发送保活消息
-                    if not done:
-                        keepalive_counter += 1
+                        # 如果没有任务完成，发送保活消息
+                        if not done:
+                            keepalive_counter += 1
 
-                        # 发送简单的换行符作为保活消息
-                        yield "\n"
-                        continue
+                            # 发送简单的换行符作为保活消息
+                            yield "\n"
+                            continue
 
-                    # 检查已完成的任务是否成功
-                    for task in done:
-                        api_key = tasks_map[task]
-                        try:
-                            status = task.result()
-                            # 如果有成功响应内容
-                            if status == "success":
-                                success = True
-                                log(
-                                    "info",
-                                    "非流式请求成功",
-                                    extra={
-                                        "key": api_key[:8],
-                                        "request_type": "non-stream",
-                                        "model": chat_request.model,
-                                    },
-                                )
-                                (
-                                    cached_response,
-                                    cache_hit,
-                                ) = await response_cache_manager.get_and_remove(
-                                    cache_key
-                                )
+                        # 检查已完成的任务是否成功
+                        for task in done:
+                            api_key = tasks_map[task]
+                            try:
+                                status = task.result()
+                                # 如果有成功响应内容
+                                if status == "success":
+                                    success = True
+                                    log(
+                                        "info",
+                                        "非流式请求成功",
+                                        extra={
+                                            "key": api_key[:8],
+                                            "request_type": "non-stream",
+                                            "model": chat_request.model,
+                                        },
+                                    )
+                                    (
+                                        cached_response,
+                                        cache_hit,
+                                    ) = await response_cache_manager.get_and_remove(
+                                        cache_key
+                                    )
+                                    if cache_hit and cached_response:
+                                        attach_exception_consumer(tasks)
+                                        # 发送最终的非流式响应
+                                        if is_gemini:
+                                            final_response = cached_response.data
+                                        else:
+                                            final_response = openAI_from_Gemini(
+                                                cached_response, stream=False
+                                            )
 
-                                # 发送最终的非流式响应
-                                if is_gemini:
-                                    final_response = cached_response.data
-                                else:
-                                    final_response = openAI_from_Gemini(
-                                        cached_response, stream=False
+                                        # 将非流式响应作为字符串发送
+                                        yield json.dumps(final_response, ensure_ascii=False)
+                                        return
+                                    success = False
+                                elif status == "empty":
+                                    # 增加空响应计数
+                                    empty_response_count += 1
+                                    log(
+                                        "warning",
+                                        f"空响应计数: {empty_response_count}/{settings.MAX_EMPTY_RESPONSES}",
+                                        extra={
+                                            "key": api_key[:8],
+                                            "request_type": "non-stream",
+                                            "model": chat_request.model,
+                                        },
                                     )
 
-                                # 将非流式响应作为字符串发送
-                                yield json.dumps(final_response, ensure_ascii=False)
-                                return
-                            elif status == "empty":
-                                # 增加空响应计数
-                                empty_response_count += 1
-                                log(
-                                    "warning",
-                                    f"空响应计数: {empty_response_count}/{settings.MAX_EMPTY_RESPONSES}",
-                                    extra={
-                                        "key": api_key[:8],
-                                        "request_type": "non-stream",
-                                        "model": chat_request.model,
-                                    },
-                                )
+                            except Exception as e:
+                                handle_gemini_error(e, api_key)
 
-                        except Exception as e:
-                            handle_gemini_error(e, api_key)
-
-                        # 更新任务列表，移除已完成的任务
-                        tasks = [(k, t) for k, t in tasks if not t.done()]
+                            # 更新任务列表，移除已完成的任务
+                            tasks = [(k, t) for k, t in tasks if not t.done()]
+                except (asyncio.CancelledError, GeneratorExit):
+                    await cancel_pending_tasks(tasks)
+                    raise
 
                 # 如果当前批次没有成功响应，并且还有密钥可用，则继续尝试
                 if not success and valid_keys:
@@ -740,22 +673,27 @@ async def process_nonstream_with_keepalive_stream(
                     return
 
             # 如果所有尝试都失败
+            failure_msg = (
+                "所有API密钥已达到每日调用限制\n请等待配额重置或添加新密钥"
+                if hit_daily_limit
+                else "所有API密钥均请求失败\n具体错误请查看轮询日志"
+            )
             log(
                 "error",
-                "API key 替换失败，所有API key都已尝试，请重新配置或稍后重试",
+                failure_msg.replace("\n", "，"),
                 extra={"request_type": "switch_key"},
             )
 
             if is_gemini:
                 error_response = gemini_from_text(
-                    content="所有API密钥均请求失败\n具体错误请查看轮询日志",
+                    content=failure_msg,
                     finish_reason="STOP",
                     stream=False,
                 )
             else:
                 error_response = openAI_from_text(
                     model=chat_request.model,
-                    content="所有API密钥均请求失败\n具体错误请查看轮询日志",
+                    content=failure_msg,
                     finish_reason="stop",
                     stream=False,
                     role="error",

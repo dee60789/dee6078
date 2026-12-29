@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 from app.models.schemas import ChatCompletionRequest
@@ -150,6 +151,29 @@ class GeminiClient:
     EXTRA_MODELS = [
         model.strip() for model in extra_models_str.split(",") if model.strip()
     ]
+    _async_client: Optional[httpx.AsyncClient] = None
+    _async_client_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    @classmethod
+    def get_async_client(cls) -> httpx.AsyncClient:
+        """获取与当前事件循环绑定的可复用 httpx.AsyncClient。"""
+        current_loop = asyncio.get_running_loop()
+        if (
+            cls._async_client is None
+            or cls._async_client.is_closed
+            or cls._async_client_loop is not current_loop
+        ):
+            cls._async_client = httpx.AsyncClient(timeout=600)
+            cls._async_client_loop = current_loop
+        return cls._async_client
+
+    @classmethod
+    async def close_async_client(cls):
+        """关闭共享的 httpx.AsyncClient。"""
+        if cls._async_client is not None and not cls._async_client.is_closed:
+            await cls._async_client.aclose()
+        cls._async_client = None
+        cls._async_client_loop = None
 
     def __init__(self, api_key: str):
         self.api_key = api_key
@@ -319,46 +343,46 @@ class GeminiClient:
             "Content-Type": "application/json",
         }
 
-        async with httpx.AsyncClient() as client:
-            async with client.stream(
-                "POST", url, headers=headers, json=data, timeout=600
-            ) as response:
-                try:
-                    # 检查响应状态码，如果不是成功，则先消费响应体再抛出异常
-                    if response.status_code != 200:
-                        await response.aread()
-                        response.raise_for_status()
+        client = self.get_async_client()
+        async with client.stream(
+            "POST", url, headers=headers, json=data, timeout=600
+        ) as response:
+            try:
+                # 检查响应状态码，如果不是成功，则先消费响应体再抛出异常
+                if response.status_code != 200:
+                    await response.aread()
+                    response.raise_for_status()
 
-                    buffer = b""  # 用于累积可能不完整的 JSON 数据
-                    async for line in response.aiter_lines():
-                        if not line.strip():  # 跳过空行 (SSE 消息分隔符)
-                            continue
-                        if line.startswith("data: "):
-                            line = line[len("data: ") :].strip()  # 去除 "data: " 前缀
+                buffer = b""  # 用于累积可能不完整的 JSON 数据
+                async for line in response.aiter_lines():
+                    if not line.strip():  # 跳过空行 (SSE 消息分隔符)
+                        continue
+                    if line.startswith("data: "):
+                        line = line[len("data: ") :].strip()  # 去除 "data: " 前缀
 
-                        # 检查是否是结束标志，如果是，结束循环
-                        if line == "[DONE]":
-                            break
+                    # 检查是否是结束标志，如果是，结束循环
+                    if line == "[DONE]":
+                        break
 
-                        buffer += line.encode("utf-8")
-                        try:
-                            # 尝试解析整个缓冲区
-                            data = json.loads(buffer.decode("utf-8"))
-                            # 解析成功，清空缓冲区
-                            buffer = b""
-                            yield GeminiResponseWrapper(data)
+                    buffer += line.encode("utf-8")
+                    try:
+                        # 尝试解析整个缓冲区
+                        data = json.loads(buffer.decode("utf-8"))
+                        # 解析成功，清空缓冲区
+                        buffer = b""
+                        yield GeminiResponseWrapper(data)
 
-                        except json.JSONDecodeError:
-                            # JSON 不完整，继续累积到 buffer
-                            continue
+                    except json.JSONDecodeError:
+                        # JSON 不完整，继续累积到 buffer
+                        continue
 
-                except Exception as e:
-                    # 在重新抛出异常之前，确保响应体被完全读取
-                    if not response.is_closed:
-                        await response.aread()
-                    raise e
-                finally:
-                    log("info", "流式请求结束")
+            except Exception as e:
+                # 在重新抛出异常之前，确保响应体被完全读取
+                if not response.is_closed:
+                    await response.aread()
+                raise e
+            finally:
+                log("info", "流式请求结束")
 
     # 非流式处理
     async def complete_chat(
@@ -374,16 +398,13 @@ class GeminiClient:
             "Content-Type": "application/json",
         }
 
-        try:
-            async with httpx.AsyncClient() as client:
-                response = await client.post(
-                    url, headers=headers, json=data, timeout=600
-                )
-                response.raise_for_status()  # 检查 HTTP 错误状态
+        client = self.get_async_client()
+        response = await client.post(
+            url, headers=headers, json=data, timeout=600
+        )
+        response.raise_for_status()  # 检查 HTTP 错误状态
 
-            return GeminiResponseWrapper(response.json())
-        except Exception:
-            raise
+        return GeminiResponseWrapper(response.json())
 
     # OpenAI 格式请求转换为 gemini 格式请求
     def convert_messages(self, messages, use_system_prompt=False, model=None):
@@ -424,10 +445,11 @@ class GeminiClient:
                     tool_call_id = message.get("tool_call_id")
 
                     prefix = "call_"
-                    if tool_call_id.startswith(prefix):
+                    if isinstance(tool_call_id, str) and tool_call_id.startswith(prefix):
                         # 假设 tool_call_id = f"call_{function_name}" (response.py中的处理)
                         function_name = tool_call_id[len(prefix) :]
                     else:
+                        errors.append(f"Invalid or missing tool_call_id: {tool_call_id}")
                         continue
 
                     function_response_part = {
@@ -501,21 +523,23 @@ class GeminiClient:
                     else:
                         gemini_history.append({"role": role_to_use, "parts": parts})
         if errors:
-            return errors
+            log("warning", f"消息转换存在部分异常: {'; '.join(errors)}")
 
         # --- 后处理 ---
 
         # 注入搜索提示
         if settings.search["search_mode"] and model and model.endswith("-search"):
+            insert_pos = max(0, len(gemini_history) - 2)
             gemini_history.insert(
-                len(gemini_history) - 2,
+                insert_pos,
                 {"role": "user", "parts": [{"text": settings.search["search_prompt"]}]},
             )
 
         # 注入随机字符串
-        if settings.RANDOM_STRING:
+        if settings.RANDOM_STRING and gemini_history:
+            first_insert = min(1, len(gemini_history))
             gemini_history.insert(
-                1,
+                first_insert,
                 {
                     "role": "user",
                     "parts": [
@@ -527,8 +551,9 @@ class GeminiClient:
                     ],
                 },
             )
+            tail_insert = max(0, len(gemini_history) - 1)
             gemini_history.insert(
-                len(gemini_history) - 1,
+                tail_insert,
                 {
                     "role": "user",
                     "parts": [
@@ -549,26 +574,26 @@ class GeminiClient:
         url = "https://generativelanguage.googleapis.com/v1beta/models?key={}".format(
             api_key
         )
-        async with httpx.AsyncClient() as client:
-            response = await client.get(url)
-            response.raise_for_status()
-            data = response.json()
-            models = []
-            for model in data.get("models", []):
-                models.append(model["name"])
-                # 支援 gemini-2 / gemini-3 / gemini-4 嘅 -search 聯網版本
-                if (
-                    (
-                        model["name"].startswith("models/gemini-2")
-                        or model["name"].startswith("models/gemini-3")
-                        or model["name"].startswith("models/gemini-4")
-                    )
-                    and settings.search["search_mode"]
-                ):
-                    models.append(model["name"] + "-search")
-            models.extend(GeminiClient.EXTRA_MODELS)
+        client = GeminiClient.get_async_client()
+        response = await client.get(url, timeout=30)
+        response.raise_for_status()
+        data = response.json()
+        models = []
+        for model in data.get("models", []):
+            models.append(model["name"])
+            # 支援 gemini-2 / gemini-3 / gemini-4 嘅 -search 聯網版本
+            if (
+                (
+                    model["name"].startswith("models/gemini-2")
+                    or model["name"].startswith("models/gemini-3")
+                    or model["name"].startswith("models/gemini-4")
+                )
+                and settings.search["search_mode"]
+            ):
+                models.append(model["name"] + "-search")
+        models.extend(GeminiClient.EXTRA_MODELS)
 
-            return models
+        return models
 
     @staticmethod
     async def list_native_models(api_key):
@@ -578,7 +603,7 @@ class GeminiClient:
         url = "https://generativelanguage.googleapis.com/v1beta/models?key={}".format(
             api_key
         )
-        async with httpx.AsyncClient() as client:
-            response = await client.get(url)
-            response.raise_for_status()
-            return response.json()
+        client = GeminiClient.get_async_client()
+        response = await client.get(url, timeout=30)
+        response.raise_for_status()
+        return response.json()

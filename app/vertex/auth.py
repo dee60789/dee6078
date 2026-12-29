@@ -1,3 +1,4 @@
+import secrets
 from fastapi import HTTPException, Header
 from fastapi.security import APIKeyHeader
 from typing import Optional
@@ -13,7 +14,12 @@ api_key_header = APIKeyHeader(name="Authorization", auto_error=False)
 
 # Function to validate API key
 def validate_api_key(api_key_to_validate: str) -> bool:
-    return True
+    if not isinstance(api_key_to_validate, str) or not api_key_to_validate:
+        return False
+    expected_key = getattr(settings, "PASSWORD", "") or config.API_KEY
+    if not expected_key:
+        return False
+    return secrets.compare_digest(api_key_to_validate, expected_key)
 
 
 # Dependency for API key validation
@@ -32,7 +38,7 @@ async def get_api_key(authorization: Optional[str] = Header(None)):
         )
 
     # Extract the API key
-    api_key = authorization.replace("Bearer ", "")
+    api_key = authorization[len("Bearer ") :]
 
     # Validate the API key
     if not validate_api_key(api_key):  # Call local validate_api_key

@@ -31,7 +31,7 @@ import webbrowser
 BASE_DIR = pathlib.Path(__file__).parent
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
-app = FastAPI(limit="50M")
+app = FastAPI()
 
 # --------------- CORS 中间件 ---------------
 # 如果 ALLOWED_ORIGINS 为空列表，则不允许任何跨域请求
@@ -250,6 +250,11 @@ async def startup_event():
     open_browser()
 
 
+@app.on_event("shutdown")
+async def shutdown_event():
+    await GeminiClient.close_async_client()
+
+
 # --------------- 异常处理 ---------------
 
 
@@ -287,7 +292,12 @@ async def root(request: Request):
     """
     根路由 - 返回静态 HTML 文件
     """
-    base_url = str(request.base_url).replace("http", "https")
+    base_url = str(request.base_url)
+    if base_url.startswith("http://") and not (
+        base_url.startswith("http://127.0.0.1")
+        or base_url.startswith("http://localhost")
+    ):
+        base_url = "https://" + base_url[len("http://") :]
     api_url = f"{base_url}v1" if base_url.endswith("/") else f"{base_url}/v1"
     # 直接返回 index.html 文件
     return templates.TemplateResponse(

@@ -20,15 +20,14 @@ security = HTTPBearer()
 
 
 @router.get("/list")
-async def list_models(credentials: HTTPAuthorizationCredentials = Depends(security)):
+async def list_models_legacy(credentials: HTTPAuthorizationCredentials = Depends(security)):
     """
     List available models for Vertex generation.
 
     Returns a list of models in OpenAI-compatible format.
     """
     # Validate API key
-    api_key = validate_api_key(credentials)
-    if not api_key:
+    if not validate_api_key(credentials.credentials):
         raise HTTPException(status_code=401, detail="Invalid API key")
 
     # Get available models
@@ -107,8 +106,7 @@ async def refresh_models(credentials: HTTPAuthorizationCredentials = Depends(sec
     Forces a refresh of the models available from the configuration source.
     """
     # Validate API key
-    api_key = validate_api_key(credentials)
-    if not api_key:
+    if not validate_api_key(credentials.credentials):
         raise HTTPException(status_code=401, detail="Invalid API key")
 
     vertex_log("info", "Attempting to refresh models configuration")

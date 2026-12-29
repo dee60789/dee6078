@@ -156,8 +156,7 @@ async def vertex_list_models(
     request: Request, _=Depends(custom_verify_password), _2=Depends(verify_user_agent)
 ):
     # 使用vertex/routes/models_api的实现
-    assert current_api_key is not None
-    return await models_api.list_models(request, current_api_key)
+    return await models_api.list_models(request, current_api_key or settings.PASSWORD)
 
 
 # API路由
@@ -374,9 +373,8 @@ async def vertex_chat_completions(
     )
 
     # 调用vertex/routes/chat_api的实现
-    assert current_api_key is not None
     return await chat_api.chat_completions(
-        http_request, vertex_request, current_api_key
+        http_request, vertex_request, current_api_key or settings.PASSWORD
     )
 
 
