@@ -323,6 +323,42 @@ class TestAppIntegration(unittest.TestCase):
             settings.PASSWORD = orig_pw
             settings.WEB_PASSWORD = orig_web
 
+    def test_gemini_native_models_forwards_pagination_and_error_shape(self):
+        from app.utils.response import gemini_from_text
+
+        err_obj = gemini_from_text(content="oops", finish_reason="STOP", stream=False)
+        self.assertIsInstance(err_obj["candidates"], list)
+        self.assertEqual(err_obj["candidates"][0]["content"]["parts"][0]["text"], "oops")
+        self.assertEqual(err_obj["candidates"][0]["finishReason"], "STOP")
+
+        err_sse = gemini_from_text(content="oops", finish_reason="STOP", stream=True)
+        parsed = json.loads(err_sse.removeprefix("data: ").strip())
+        self.assertIsInstance(parsed["candidates"], list)
+
+        orig_pw = settings.PASSWORD
+        try:
+            settings.PASSWORD = "test-pw"
+            mock_list_native = AsyncMock(return_value={"models": []})
+            with patch("app.main.check_version", new=AsyncMock(return_value=False)), patch(
+                "app.main.init_vertex_ai", new=AsyncMock(return_value=False)
+            ), patch("app.main.open_browser"), patch.object(
+                GeminiClient, "list_native_models", mock_list_native
+            ):
+                with TestClient(app) as client:
+                    api_routes.key_manager.api_keys = ["AIzaSyTestKey0000000000000000000000001"]
+                    api_routes.key_manager._reset_key_stack()
+                    resp = client.get(
+                        "/gemini/v1beta/models?pageToken=tok123&pageSize=50",
+                        headers={"x-goog-api-key": "test-pw"},
+                    )
+                    self.assertEqual(resp.status_code, 200)
+                    mock_list_native.assert_awaited_once()
+                    _, kwargs = mock_list_native.call_args
+                    self.assertEqual(kwargs["page_token"], "tok123")
+                    self.assertEqual(kwargs["page_size"], 50)
+        finally:
+            settings.PASSWORD = orig_pw
+
 
 if __name__ == "__main__":
     unittest.main()

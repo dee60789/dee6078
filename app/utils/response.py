@@ -45,11 +45,13 @@ def gemini_from_text(
     """
     根据传入参数，创建 Gemini API 标准响应对象块 (GenerateContentResponse 格式)。
     """
-    gemini_response = {
-        "candidates": {"index": 0, "content": {"parts": [], "role": "model"}}
-    }
+    candidate = {"index": 0, "content": {"parts": [], "role": "model"}}
     if content:
-        gemini_response["candidates"]["content"]["parts"].append({"text": content})
+        candidate["content"]["parts"].append({"text": content})
+    if finish_reason:
+        candidate["finishReason"] = finish_reason
+
+    gemini_response = {"candidates": [candidate]}
 
     if finish_reason:
         gemini_response["usageMetadata"] = {"totalTokenCount": total_token_count}

@@ -395,7 +395,11 @@ async def chat_completions(
 @router.get("/gemini/v1beta/models")
 @router.get("/gemini/v1/models")
 async def gemini_list_models(
-    request: Request, _=Depends(custom_verify_password), _2=Depends(verify_user_agent)
+    request: Request,
+    pageToken: Optional[str] = Query(None),
+    pageSize: Optional[int] = Query(None),
+    _=Depends(custom_verify_password),
+    _2=Depends(verify_user_agent),
 ):
     """gemini 端点的模型获取"""
     assert key_manager is not None
@@ -406,7 +410,9 @@ async def gemini_list_models(
             detail="No valid API keys available.",
         )
 
-    return await GeminiClient.list_native_models(api_key)
+    return await GeminiClient.list_native_models(
+        api_key, page_token=pageToken, page_size=pageSize
+    )
 
 
 @router.post("/gemini/{api_version:str}/models/{model_and_responseType:path}")

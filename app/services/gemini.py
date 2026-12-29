@@ -596,14 +596,17 @@ class GeminiClient:
         return models
 
     @staticmethod
-    async def list_native_models(api_key):
+    async def list_native_models(api_key, page_token=None, page_size=None):
         """
-        获取原生Gemini模型列表
+        获取原生Gemini模型列表（支持透传 pageToken / pageSize 分页参数）
         """
-        url = "https://generativelanguage.googleapis.com/v1beta/models?key={}".format(
-            api_key
-        )
+        url = "https://generativelanguage.googleapis.com/v1beta/models"
+        params = {"key": api_key}
+        if page_token:
+            params["pageToken"] = page_token
+        if page_size is not None:
+            params["pageSize"] = page_size
         client = GeminiClient.get_async_client()
-        response = await client.get(url, timeout=30)
+        response = await client.get(url, params=params, timeout=30)
         response.raise_for_status()
         return response.json()
